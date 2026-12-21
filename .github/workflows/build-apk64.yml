@@ -1,0 +1,168 @@
+name: apk64
+
+on:
+  workflow_dispatch:
+    inputs:
+      perflog:
+        description: 'Registro de rendimiento en game_log.txt (sin pantalla de perfilador)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  APP_ID: com.maniscat2.sm64coopdx
+  PKG_ID: com.maniscat2.sm64coopdx.fps
+  APP_NAME: "SM64 CoopDX 64-bit FPS"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reconstruir codigo fuente
+        run: |
+          cat parts/src.zip.part* > src.zip
+          D=$(unzip -Z1 src.zip | head -1 | cut -d/ -f1)
+          unzip -q src.zip
+          cp -a "$D"/. .
+          rm -rf "$D" src.zip parts
+          ls
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar dependencias y SDK
+        run: |
+          sudo apt update
+          sudo apt install -y build-essential git python3 libglew-dev libsdl2-dev libz-dev libcurl4-openssl-dev g++ zip unzip wget apksigner
+          mkdir -p $HOME/android-sdk/cmdline-tools
+          cd $HOME/android-sdk/cmdline-tools
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip -O tools.zip
+          unzip -q tools.zip && rm tools.zip
+          mv cmdline-tools latest
+          export ANDROID_HOME=$HOME/android-sdk
+          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+          echo "sdk.dir=$HOME/android-sdk" > $GITHUB_WORKSPACE/platform/local.properties
+
+      - name: Registro de rendimiento (perflog)
+        if: ${{ inputs.perflog }}
+        run: |
+          python3 - << 'PYEOF'
+          import pathlib
+
+          def patch(path, old, new):
+              p = pathlib.Path(path); t = p.read_text()
+              assert t.count(old) == 1, (path, old[:50])
+              p.write_text(t.replace(old, new))
+
+          patch('src/pc/gfx/gfx_pc.c',
+                'static void gfx_flush(void) {\n    if (buf_vbo_len > 0) {\n        gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);\n',
+                'f64 clock_elapsed_f64(void);\nf64 gDbgFlushTime = 0;\nu32 gDbgDraws = 0;\nu32 gDbgTris = 0;\n\n'
+                'static void gfx_flush(void) {\n    if (buf_vbo_len > 0) {\n        gDbgDraws++;\n        gDbgTris += (u32) buf_vbo_num_tris;\n'
+                '        f64 flushT0 = clock_elapsed_f64();\n'
+                '        gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);\n'
+                '        gDbgFlushTime += clock_elapsed_f64() - flushT0;\n')
+
+          patch('src/pc/pc_main.c',
+                '#include "pc/utils/misc.h"\n',
+                '#include "pc/utils/misc.h"\n\n'
+                'extern f64 gDbgFlushTime;\nextern u32 gDbgDraws;\nextern u32 gDbgTris;\n'
+                'static f64 sPerfStart = 0, sPerfRun = 0, sPerfSwap = 0, sPerfGame = 0;\n'
+                'static u32 sPerfFrames = 0, sPerfTicks = 0;\n')
+
+          patch('src/pc/pc_main.c',
+                '        send_display_list(gGfxSPTask);\n        gfx_end_frame_render();\n        gfx_display_frame();\n',
+                '        f64 perfT0 = clock_elapsed_f64();\n'
+                '        send_display_list(gGfxSPTask);\n'
+                '        f64 perfT1 = clock_elapsed_f64();\n'
+                '        gfx_end_frame_render();\n        gfx_display_frame();\n'
+                '        f64 perfT2 = clock_elapsed_f64();\n'
+                '        sPerfFrames++;\n        sPerfRun += perfT1 - perfT0;\n        sPerfSwap += perfT2 - perfT1;\n')
+
+          patch('src/pc/pc_main.c',
+                '    CTX_EXTENT(CTX_GAME_LOOP, game_loop_one_iteration);\n',
+                '    f64 perfG0 = clock_elapsed_f64();\n'
+                '    CTX_EXTENT(CTX_GAME_LOOP, game_loop_one_iteration);\n'
+                '    sPerfGame += clock_elapsed_f64() - perfG0;\n'
+                '    sPerfTicks++;\n')
+
+          patch('src/pc/pc_main.c',
+                '    // compute and update the frame rate every 10 rendered frames\n',
+                '    {\n'
+                '        f64 perfNow = clock_elapsed_f64();\n'
+                '        if (sPerfStart == 0) {\n'
+                '            sPerfStart = perfNow;\n'
+                '        } else if (perfNow - sPerfStart >= 1.0 && sPerfFrames > 0 && sPerfTicks > 0) {\n'
+                '            printf("PERF %.1fs frames=%u ticks=%u | por fotograma: gfxrun=%.2fms flush=%.2fms swap=%.2fms draws=%.0f tris=%.0f | por tick: game=%.2fms\\n",\n'
+                '                perfNow - sPerfStart, sPerfFrames, sPerfTicks,\n'
+                '                sPerfRun * 1000.0 / sPerfFrames, gDbgFlushTime * 1000.0 / sPerfFrames, sPerfSwap * 1000.0 / sPerfFrames,\n'
+                '                (f64) gDbgDraws / sPerfFrames, (f64) gDbgTris / sPerfFrames, sPerfGame * 1000.0 / sPerfTicks);\n'
+                '            fflush(stdout);\n'
+                '            sPerfStart = perfNow;\n'
+                '            sPerfRun = 0; sPerfSwap = 0; sPerfGame = 0;\n'
+                '            sPerfFrames = 0; sPerfTicks = 0;\n'
+                '            gDbgFlushTime = 0; gDbgDraws = 0; gDbgTris = 0;\n'
+                '        }\n'
+                '    }\n\n'
+                '    // compute and update the frame rate every 10 rendered frames\n')
+          PYEOF
+          git diff --stat
+
+      - name: Identidad de la app y carpeta de datos (64 bits)
+        run: |
+          python3 - << 'PYID'
+          import os, re, pathlib
+
+          def sub(path, pat, fn):
+              p = pathlib.Path(path); t = p.read_text()
+              n, c = re.subn(pat, fn, t)
+              assert c >= 1, (path, pat)
+              p.write_text(n)
+
+          sub('platform/app/build.gradle', r'applicationId "[^"]*"', lambda m: 'applicationId "%s"' % os.environ['PKG_ID'])
+          sub('platform/app/build.gradle', r"abiFilters 'arm64-v8a', 'x86_64'", lambda m: "abiFilters 'arm64-v8a'")
+          sub('platform/app/jni/Application.mk', r'APP_ABI := arm64-v8a x86_64', lambda m: 'APP_ABI := arm64-v8a')
+          sub('src/pc/platform.h', r'ANDROID_APPNAME "[^"]*"', lambda m: 'ANDROID_APPNAME "%s"' % os.environ['APP_ID'])
+          sub('platform/app/src/main/res/values/strings.xml', r'<string name="app_name">[^<]*</string>', lambda m: '<string name="app_name">%s</string>' % os.environ['APP_NAME'])
+          sub('src/pc/configfile.c', r'(unsigned int configDrawDistance\s*= )\d+;', lambda m: m.group(1) + '3;')
+          PYID
+          grep -n "applicationId\|abiFilters" platform/app/build.gradle
+          grep -n "APP_ABI" platform/app/jni/Application.mk
+          grep -n "ANDROID_APPNAME" src/pc/platform.h
+          grep -n "app_name" platform/app/src/main/res/values/strings.xml
+          grep -n "configDrawDistance  *=" src/pc/configfile.c
+
+      - name: Make del host (genera archivos del juego)
+        run: |
+          make -j$(nproc) TOUCH_CONTROLS=1 > make.log 2>&1 || {
+            echo "=== ERRORES ==="; grep -n -E "error|\*\*\*" make.log | head -30
+            echo "=== FINAL ==="; tail -20 make.log; exit 1; }
+
+      - name: Gradle (APK de 64 bits)
+        run: |
+          chmod +x platform/gradlew
+          ./platform/gradlew assembleRelease > gradle.log 2>&1 || {
+            echo "=== ERRORES ==="; grep -n -E "error:|undefined|FAILED|What went wrong|Execution failed" gradle.log | head -40
+            echo "=== FINAL ==="; tail -30 gradle.log; exit 1; }
+          apksigner sign --key platform/android/key.pk8 --cert platform/android/certificate.pem \
+            platform/app/build/outputs/apk/release/app-release-unsigned.apk
+          mkdir -p out && cp platform/app/build/outputs/apk/release/app-release-unsigned.apk out/sm64coopdx_arm64.apk
+          unzip -l out/sm64coopdx_arm64.apk | grep -E "lib/|\.so"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sm64coopdx-arm64-apk
+          path: out/sm64coopdx_arm64.apk
+
+      - name: Publicar APK en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk64-${{ github.run_number }}" out/sm64coopdx_arm64.apk --repo "${{ github.repository }}" --title "APK 64 bits FPS ${{ github.run_number }}" --notes "APK arm64 compilado con los parches de FPS"
