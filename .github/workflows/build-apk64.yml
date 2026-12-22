@@ -56,65 +56,133 @@ jobs:
         run: |
           python3 - << 'PYEOF'
           import pathlib
+          import re
 
-          def patch(path, old, new):
-              p = pathlib.Path(path); t = p.read_text()
-              assert t.count(old) == 1, (path, old[:50])
-              p.write_text(t.replace(old, new))
+          gfx_path = pathlib.Path('src/pc/gfx/gfx_pc.c')
+          gfx = gfx_path.read_text()
+          stats_marker = 'static struct GfxPerfStats sGfxPerfStats;\n'
+          stats_macro = (
+              '#if defined(PERF_LOG)\n'
+              '#define GFX_PERF_STATS_ENABLED true\n'
+              '#else\n'
+              '#define GFX_PERF_STATS_ENABLED configPerformanceDebug\n'
+              '#endif\n'
+          )
+          if 'GFX_PERF_STATS_ENABLED' not in gfx:
+              if gfx.count(stats_marker) != 1:
+                  raise SystemExit('PERFLOG: no se encontró el bloque GfxPerfStats esperado en gfx_pc.c')
+              gfx = gfx.replace(stats_marker, stats_marker + stats_macro, 1)
 
-          patch('src/pc/gfx/gfx_pc.c',
-                'static void gfx_flush(void) {\n    if (buf_vbo_len > 0) {\n        gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);\n',
-                'f64 clock_elapsed_f64(void);\nf64 gDbgFlushTime = 0;\nu32 gDbgDraws = 0;\nu32 gDbgTris = 0;\n\n'
-                'static void gfx_flush(void) {\n    if (buf_vbo_len > 0) {\n        gDbgDraws++;\n        gDbgTris += (u32) buf_vbo_num_tris;\n'
-                '        f64 flushT0 = clock_elapsed_f64();\n'
-                '        gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);\n'
-                '        gDbgFlushTime += clock_elapsed_f64() - flushT0;\n')
+          old_return = 'if (!configPerformanceDebug) { return; }'
+          return_count = gfx.count(old_return)
+          if return_count == 3:
+              gfx = gfx.replace(old_return, 'if (!GFX_PERF_STATS_ENABLED) { return; }')
+          elif return_count != 0:
+              raise SystemExit('PERFLOG: cantidad inesperada de filtros de configPerformanceDebug en gfx_pc.c')
 
-          patch('src/pc/pc_main.c',
-                '#include "pc/utils/misc.h"\n',
-                '#include "pc/utils/misc.h"\n\n'
-                'extern f64 gDbgFlushTime;\nextern u32 gDbgDraws;\nextern u32 gDbgTris;\n'
-                'static f64 sPerfStart = 0, sPerfRun = 0, sPerfSwap = 0, sPerfGame = 0;\n'
-                'static u32 sPerfFrames = 0, sPerfTicks = 0;\n')
+          old_if = 'if (configPerformanceDebug) {'
+          if_count = gfx.count(old_if)
+          if if_count == 2:
+              gfx = gfx.replace(old_if, 'if (GFX_PERF_STATS_ENABLED) {')
+          elif if_count != 0:
+              raise SystemExit('PERFLOG: cantidad inesperada de bloques de estadísticas en gfx_pc.c')
+          gfx_path.write_text(gfx)
 
-          patch('src/pc/pc_main.c',
-                '        send_display_list(gGfxSPTask);\n        gfx_end_frame_render();\n        gfx_display_frame();\n',
-                '        f64 perfT0 = clock_elapsed_f64();\n'
-                '        send_display_list(gGfxSPTask);\n'
-                '        f64 perfT1 = clock_elapsed_f64();\n'
-                '        gfx_end_frame_render();\n        gfx_display_frame();\n'
-                '        f64 perfT2 = clock_elapsed_f64();\n'
-                '        sPerfFrames++;\n        sPerfRun += perfT1 - perfT0;\n        sPerfSwap += perfT2 - perfT1;\n')
+          main_path = pathlib.Path('src/pc/pc_main.c')
+          main = main_path.read_text()
+          misc_include = '#include "pc/utils/misc.h"\n'
+          gfx_include = '#include "pc/gfx/gfx_pc.h"\n'
+          if gfx_include not in main:
+              if main.count(misc_include) != 1:
+                  raise SystemExit('PERFLOG: no se encontró el punto de inclusión de pc_main.c')
+              main = main.replace(misc_include, misc_include + gfx_include, 1)
 
-          patch('src/pc/pc_main.c',
-                '    CTX_EXTENT(CTX_GAME_LOOP, game_loop_one_iteration);\n',
-                '    f64 perfG0 = clock_elapsed_f64();\n'
-                '    CTX_EXTENT(CTX_GAME_LOOP, game_loop_one_iteration);\n'
-                '    sPerfGame += clock_elapsed_f64() - perfG0;\n'
-                '    sPerfTicks++;\n')
+          helper_marker = 'void produce_interpolation_frames_and_delay(void) {\n'
+          helper = r'''#ifdef PERF_LOG
+          static f64 sPerfLogStart = 0.0;
+          static u32 sPerfLogFrames = 0;
+          static u64 sPerfLogDrawCalls = 0;
+          static u64 sPerfLogTriangles = 0;
+          static u64 sPerfLogVertexBytes = 0;
+          static u64 sPerfLogTextureUploads = 0;
+          static u64 sPerfLogTextureBytes = 0;
+          static u64 sPerfLogGlSubmitUs = 0;
+          static u64 sPerfLogShaderBuilds = 0;
+          static u32 sPerfLogMaxBatchTriangles = 0;
 
-          patch('src/pc/pc_main.c',
-                '    // compute and update the frame rate every 10 rendered frames\n',
-                '    {\n'
-                '        f64 perfNow = clock_elapsed_f64();\n'
-                '        if (sPerfStart == 0) {\n'
-                '            sPerfStart = perfNow;\n'
-                '        } else if (perfNow - sPerfStart >= 1.0 && sPerfFrames > 0 && sPerfTicks > 0) {\n'
-                '            printf("PERF %.1fs frames=%u ticks=%u | por fotograma: gfxrun=%.2fms flush=%.2fms swap=%.2fms draws=%.0f tris=%.0f | por tick: game=%.2fms\\n",\n'
-                '                perfNow - sPerfStart, sPerfFrames, sPerfTicks,\n'
-                '                sPerfRun * 1000.0 / sPerfFrames, gDbgFlushTime * 1000.0 / sPerfFrames, sPerfSwap * 1000.0 / sPerfFrames,\n'
-                '                (f64) gDbgDraws / sPerfFrames, (f64) gDbgTris / sPerfFrames, sPerfGame * 1000.0 / sPerfTicks);\n'
-                '            fflush(stdout);\n'
-                '            sPerfStart = perfNow;\n'
-                '            sPerfRun = 0; sPerfSwap = 0; sPerfGame = 0;\n'
-                '            sPerfFrames = 0; sPerfTicks = 0;\n'
-                '            gDbgFlushTime = 0; gDbgDraws = 0; gDbgTris = 0;\n'
-                '        }\n'
-                '    }\n\n'
-                '    // compute and update the frame rate every 10 rendered frames\n')
+          static void pc_perf_log_frame(void) {
+              struct GfxPerfStats stats = { 0 };
+              f64 now = clock_elapsed_f64();
+              gfx_pc_get_perf_stats(&stats);
+              sPerfLogFrames++;
+              sPerfLogDrawCalls += stats.drawCalls;
+              sPerfLogTriangles += stats.triangles;
+              sPerfLogVertexBytes += stats.vertexUploadBytes;
+              sPerfLogTextureUploads += stats.textureUploads;
+              sPerfLogTextureBytes += stats.textureUploadBytes;
+              sPerfLogGlSubmitUs += stats.glSubmitMicroseconds;
+              sPerfLogShaderBuilds += stats.shaderBuilds;
+              if (stats.maxBatchTriangles > sPerfLogMaxBatchTriangles) {
+                  sPerfLogMaxBatchTriangles = stats.maxBatchTriangles;
+              }
+
+              if (sPerfLogStart <= 0.0) {
+                  sPerfLogStart = now;
+                  return;
+              }
+              f64 elapsed = now - sPerfLogStart;
+              if (elapsed < 5.0 || sPerfLogFrames == 0) { return; }
+              f64 frames = (f64)sPerfLogFrames;
+              printf("[PERF] interval=%.1fs frames=%u avg_draws=%.1f avg_tris=%.1f avg_vertex_kb=%.2f avg_texture_uploads=%.2f avg_texture_kb=%.2f avg_gl_submit_us=%.1f avg_shader_builds=%.2f max_batch_tris=%u\n",
+                     elapsed, sPerfLogFrames,
+                     (f64)sPerfLogDrawCalls / frames,
+                     (f64)sPerfLogTriangles / frames,
+                     (f64)sPerfLogVertexBytes / (frames * 1024.0),
+                     (f64)sPerfLogTextureUploads / frames,
+                     (f64)sPerfLogTextureBytes / (frames * 1024.0),
+                     (f64)sPerfLogGlSubmitUs / frames,
+                     (f64)sPerfLogShaderBuilds / frames,
+                     sPerfLogMaxBatchTriangles);
+              fflush(stdout);
+
+              sPerfLogStart = now;
+              sPerfLogFrames = 0;
+              sPerfLogDrawCalls = 0;
+              sPerfLogTriangles = 0;
+              sPerfLogVertexBytes = 0;
+              sPerfLogTextureUploads = 0;
+              sPerfLogTextureBytes = 0;
+              sPerfLogGlSubmitUs = 0;
+              sPerfLogShaderBuilds = 0;
+              sPerfLogMaxBatchTriangles = 0;
+          }
+          #endif
+          '''
+          helper = '\n'.join(line[10:] if line.startswith('          ') else line for line in helper.splitlines()) + '\n'
+          if 'static void pc_perf_log_frame(void)' not in main:
+              if main.count(helper_marker) != 1:
+                  raise SystemExit('PERFLOG: no se encontró produce_interpolation_frames_and_delay()')
+              main = main.replace(helper_marker, helper + helper_marker, 1)
+
+          render_marker = '        gfx_end_frame_render();\n        gfx_display_frame();\n'
+          render_call = render_marker + '#ifdef PERF_LOG\n        pc_perf_log_frame();\n#endif\n'
+          if 'pc_perf_log_frame();' not in main:
+              if main.count(render_marker) != 1:
+                  raise SystemExit('PERFLOG: no se encontró el punto único después de gfx_display_frame()')
+              main = main.replace(render_marker, render_call, 1)
+          main_path.write_text(main)
+
+          mk_path = pathlib.Path('Android.mk')
+          mk = mk_path.read_text()
+          cflags_lines = re.findall(r'(?m)^LOCAL_CFLAGS\s*:=.*$', mk)
+          if len(cflags_lines) != 1:
+              raise SystemExit('PERFLOG: Android.mk debe contener exactamente una línea LOCAL_CFLAGS :=')
+          if '-DPERF_LOG=1' not in cflags_lines[0]:
+              mk = mk.replace(cflags_lines[0], cflags_lines[0] + ' -DPERF_LOG=1', 1)
+          mk_path.write_text(mk)
+          print('PERFLOG: contadores GfxPerfStats activados; resumen cada 5 segundos en game_log.txt')
           PYEOF
-          git diff --stat
-
+          git diff --stat src/pc/gfx/gfx_pc.c src/pc/pc_main.c Android.mk
       - name: Identidad de la app y carpeta de datos (64 bits)
         run: |
           python3 - << 'PYID'
